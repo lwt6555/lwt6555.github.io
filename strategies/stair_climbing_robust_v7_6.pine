@@ -1,0 +1,515 @@
+//@version=5
+// ============================================================================
+// 爬楼梯趋势滚仓 v7.6
+// 在 v7.5 信号与定仓框架上，只收口执行和风控，不改核心进出场信号:
+//   1. 开仓当根就挂出明确价格的灾难止损。限价接针单在成交前就把止损绑到该入场单，
+//      避免成交后要等到下一根收盘才补止损。不使用 calc_on_order_fills，避免历史K线偷看。
+//   2. 灾难止损与杠杆对齐。按 TradingView 保证金公式，保证灾难止损位于强平价之前，
+//      并在需要时下调新开仓杠杆，使设定的灾难止损幅度仍然有效。
+//   3. 熊市接针单的有效期从首次挂单起算。后续信号只改价格和数量，不续期。
+//      到期撤单的当根不再立刻重挂。
+//   4. 浮盈达到启动门槛后，从本波最高收盘浮盈回吐超过比例则收盘平仓。
+// ============================================================================
+strategy(title="Stair Climbing Robust v7.6 (Cat Stop + Trail + Limit Life)", shorttitle="Stair_v7.6", overlay=true, initial_capital=10000, currency=currency.USD, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.percent, commission_value=0.05, slippage=1, margin_long=5, margin_short=5, pyramiding=60, calc_on_every_tick=false, process_orders_on_close=true, max_bars_back=500)
+
+// -------------------- 1. 回测时间与方向 --------------------
+grpTime = "1. 回测区间与方向"
+useDateRng = input.bool(true, "启用回测时间过滤", group=grpTime)
+startTime = input.time(timestamp("2022-01-01 00:00 +0800"), "开始时间", group=grpTime)
+endTime = input.time(timestamp("2029-02-01 00:00 +0800"), "结束时间", group=grpTime)
+onlyLong = input.bool(true, "只做多 (推荐, 与原版一致)", group=grpTime)
+
+// -------------------- 2. 爬楼梯核心信号 (4H/2H 通用) --------------------
+grpSig = "2. 爬楼梯核心信号 (4H/2H 通用)"
+t3Len = input.int(5, "T3 长度 (Length)", minval=2, group=grpSig)
+t3Factor = input.float(0.9, "T3 因子 (Factor)", minval=0.1, maxval=1.5, step=0.05, group=grpSig)
+volLen = input.int(60, "成交量均线周期 (Volume Period)", minval=5, group=grpSig)
+volPct = input.float(150.0, "放量门禁百分比 % (High Volume)", minval=100.0, step=5.0, group=grpSig)
+linregLen = input.int(19, "中期趋势线性回归斜率周期 (核心过滤)", minval=10, maxval=30, group=grpSig)
+baseLen = input.int(10, "基准均线周期 (Base Length)", minval=3, group=grpSig)
+longLen = input.int(14, "做多均线周期 (Long Length)", minval=5, group=grpSig)
+shortLen = input.int(11, "退出/做空均线周期 (Short Length)", minval=5, group=grpSig)
+
+// -------------------- 3. v7.5 分级引擎与熊市防失血控制 --------------------
+grpV7 = "3. 分级引擎与熊市防失血控制"
+useAsymTier = input.bool(true, "启用不对称梯队 (轻首仓试错 / 重确认滚仓)", group=grpV7)
+tier1Mult = input.float(0.65, "第 1 梯首仓试错倍率", minval=0.3, maxval=1.5, step=0.05, group=grpV7)
+tier2Mult = input.float(0.95, "第 2 梯初步接力倍率", minval=0.5, maxval=1.5, step=0.05, group=grpV7)
+tier3Mult = input.float(1.20, "第 3+ 梯趋势确认倍率", minval=0.8, maxval=1.8, step=0.05, group=grpV7)
+bullSkipProbe = input.bool(true, "牛市(EMA200上)跳过探路直接满血爬梯 (首仓直用第3梯)", group=grpV7)
+useRegimeScale = input.bool(true, "启用牛熊大环境柔性仓位 (EMA50/200)", group=grpV7)
+regimeFastLen = input.int(50, "大环境快均线 (EMA50)", minval=20, group=grpV7)
+regimeSlowLen = input.int(200, "大环境牛熊线 (EMA200)", minval=80, group=grpV7)
+bullRegimeMult = input.float(1.10, "顺大势仓位倍率 (牛市做多/熊市做空)", minval=0.8, maxval=1.5, step=0.05, group=grpV7)
+bearRegimeMult = input.float(0.65, "逆大势仓位倍率 (熊市做多降档防挨打)", minval=0.3, maxval=1.0, step=0.05, group=grpV7)
+bearEntryMode = input.string("接针且EMA200下限层(全币种推荐)", "熊市(EMA200下)控制模式", options=["接针且EMA200下限层(全币种推荐)", "禁止EMA200下开首仓(主流极致PF)", "接针不限层数(v7.4原样)"], group=grpV7)
+bearMaxLayers = input.int(2, "EMA200 下方最大允许层数 (限层模式生效, 站上200自动解封)", minval=1, maxval=10, step=1, group=grpV7)
+bearLimitAtr = input.float(1.0, "熊市首仓回踩接针距离 (ATR 倍数, 推荐 0.5~1.0)", minval=0.2, maxval=3.0, step=0.1, group=grpV7)
+bearLimitBars = input.int(6, "接针挂单有效期 (K线根数, 从首次挂单起算, 新信号不续期)", minval=1, maxval=24, step=1, group=grpV7)
+useBtcRs = input.bool(true, "启用相对 BTC 强弱 (RS) 弱势减权保护", group=grpV7)
+btcSymbol = input.symbol("BINANCE:BTCUSDT.P", "BTC 参考基准合约", group=grpV7)
+rsLookback = input.int(20, "RS 强弱对比窗口 (K线数)", minval=5, maxval=60, group=grpV7)
+rsStrongMult = input.float(1.00, "RS 领涨龙头加权倍率 (实测推荐 1.0 不加权)", minval=1.0, maxval=1.5, step=0.05, group=grpV7)
+rsWeakMult = input.float(0.70, "RS 弱势跟跌减权倍率 (超额<=-2%且汇率空头)", minval=0.3, maxval=1.0, step=0.05, group=grpV7)
+showRsRibbon = input.bool(false, "在主图底部显示 BTC 强弱色带", group=grpV7)
+
+// -------------------- 4. 滚仓与波动率定仓 --------------------
+grpPos = "4. 动态定仓与金字塔加仓"
+baseRiskUsd = input.float(100.0, "初始单笔风险基数 (平均每次止损金额)", minval=10.0, step=10.0, group=grpPos)
+compPct = input.float(25.0, "利润复利扩大百分比 % (其余75%锁仓降回撤)", minval=0.0, maxval=100.0, step=5.0, group=grpPos)
+atrLen = input.int(14, "定仓与挂单 ATR 周期", minval=5, group=grpPos)
+atrMult = input.float(2.5, "单笔止损参考距离 (ATR 倍数)", minval=1.0, maxval=5.0, step=0.1, group=grpPos)
+enablePyramid = input.bool(true, "允许浮盈加仓", group=grpPos)
+minProfitAddPct = input.float(0.2, "脱离持仓均价加仓阈值 %", minval=0.0, step=0.1, group=grpPos)
+maxLayers = input.int(40, "单波最大加仓层数", minval=1, maxval=60, group=grpPos)
+
+// -------------------- 5. 稳健风控护栏 --------------------
+grpRisk = "5. 稳健风控护栏"
+useCloseSl = input.bool(true, "启用收盘价金额止损", group=grpRisk)
+closeSlMode = input.string("按固定总额(极低回撤)", "收盘止损计算口径", options=["按固定总额(极低回撤)", "按累计风险单位(宽容持仓)"], group=grpRisk)
+closeSlMult = input.float(2.0, "收盘价止损倍数 (参考止损金额的倍数)", minval=1.0, maxval=6.0, step=0.5, group=grpRisk)
+maxTotalLev = input.float(6.0, "最大总持仓杠杆上限 (x, 按实时权益计)", minval=1.0, maxval=15.0, step=0.5, group=grpRisk)
+useCatSl = input.bool(true, "启用极端黑天鹅盘中灾难止损", group=grpRisk)
+catSlPct = input.float(28.0, "极端灾难止损幅度 % (对齐开启时, 杠杆会按此幅度下调)", minval=5.0, maxval=50.0, step=1.0, group=grpRisk)
+alignCatLev = input.bool(true, "灾难止损与强平价对齐 (推荐开启)", group=grpRisk)
+liqBufferPct = input.float(2.0, "止损与强平价之间的缓冲 %", minval=0.5, maxval=10.0, step=0.5, group=grpRisk)
+marginLongPct = input.float(5.0, "多头保证金 % (必须与策略属性一致)", minval=1.0, maxval=100.0, step=1.0, group=grpRisk)
+marginShortPct = input.float(5.0, "空头保证金 % (必须与策略属性一致)", minval=1.0, maxval=100.0, step=1.0, group=grpRisk)
+useProfitTrail = input.bool(true, "启用利润回吐平仓", group=grpRisk)
+trailArmR = input.float(3.0, "利润回吐启动门槛 (最高收盘浮盈 / 风险基数)", minval=0.5, maxval=20.0, step=0.5, group=grpRisk)
+trailGivebackPct = input.float(40.0, "从最高收盘浮盈回吐多少 % 后平仓", minval=10.0, maxval=90.0, step=5.0, group=grpRisk)
+qtyStep = input.float(0.001, "下单数量精度", minval=0.0001, group=grpRisk)
+
+// -------------------- 6. 核心指标计算 --------------------
+f_t3(_src, _len, _v) =>
+    e1 = ta.ema(_src, _len)
+    e2 = ta.ema(e1, _len)
+    e3 = ta.ema(e2, _len)
+    e4 = ta.ema(e3, _len)
+    e5 = ta.ema(e4, _len)
+    e6 = ta.ema(e5, _len)
+    c1 = -_v * _v * _v
+    c2 = 3.0 * _v * _v + 3.0 * _v * _v * _v
+    c3 = -6.0 * _v * _v - 3.0 * _v - 3.0 * _v * _v * _v
+    c4 = 1.0 + 3.0 * _v + _v * _v * _v + 3.0 * _v * _v
+    c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3
+
+f_ret_pct(_len) =>
+    not na(close[_len]) and close[_len] > 0 ? (close - close[_len]) / close[_len] * 100.0 : 0.0
+
+f_round_qty(_q, _step) =>
+    math.floor(_q / _step) * _step
+
+// 多头强平跌幅。保证金 >= 100% 时多头不会因保证金不足被强平。
+f_long_liq_drop_pct(_lev, _marginPct) =>
+    if _marginPct >= 100.0 or _lev <= 0
+        100.0
+    else
+        m = _marginPct / 100.0
+        liqRatio = ((1.0 / _lev) - 1.0) / (m - 1.0)
+        math.max(0.0, (1.0 - liqRatio) * 100.0)
+
+// 空头强平涨幅。
+f_short_liq_rise_pct(_lev, _marginPct) =>
+    if _lev <= 0
+        100.0
+    else
+        m = _marginPct / 100.0
+        liqRatio = ((1.0 / _lev) + 1.0) / (m + 1.0)
+        math.max(0.0, (liqRatio - 1.0) * 100.0)
+
+// 让“灾难止损幅度 + 缓冲”仍落在强平之前时，允许的最大杠杆。
+f_long_lev_for_drop(_dropPct, _marginPct) =>
+    if _marginPct >= 100.0
+        100.0 / math.max(_marginPct, 1.0)
+    else
+        d = math.min(0.95, math.max(0.01, _dropPct / 100.0))
+        m = _marginPct / 100.0
+        denom = 1.0 + (1.0 - d) * (m - 1.0)
+        denom > 0 ? 1.0 / denom : 1.0
+
+f_short_lev_for_rise(_risePct, _marginPct) =>
+    d = math.min(0.95, math.max(0.01, _risePct / 100.0))
+    m = _marginPct / 100.0
+    denom = (1.0 + d) * (m + 1.0) - 1.0
+    denom > 0 ? 1.0 / denom : 1.0
+
+f_proj_liq_long(_equity, _entryPx, _qty, _marginPct) =>
+    pv = syminfo.pointvalue
+    m = _marginPct / 100.0
+    denom = m - 1.0
+    if _qty <= 0 or pv <= 0 or denom == 0
+        float(na)
+    else
+        ((_equity / (pv * _qty)) - _entryPx) / denom
+
+f_proj_liq_short(_equity, _entryPx, _qty, _marginPct) =>
+    pv = syminfo.pointvalue
+    m = _marginPct / 100.0
+    denom = m + 1.0
+    if _qty <= 0 or pv <= 0
+        float(na)
+    else
+        ((_equity / (pv * _qty)) + _entryPx) / denom
+
+f_long_stop_px(_entryPx, _catPct, _liqPx, _bufferPct, _align) =>
+    stopPx = _entryPx * (1.0 - _catPct / 100.0)
+    if _align and not na(_liqPx) and _liqPx > 0
+        stopPx := math.max(stopPx, _liqPx * (1.0 + _bufferPct / 100.0))
+    stopPx := math.min(stopPx, _entryPx - syminfo.mintick)
+    math.max(syminfo.mintick, stopPx)
+
+f_short_stop_px(_entryPx, _catPct, _liqPx, _bufferPct, _align) =>
+    stopPx = _entryPx * (1.0 + _catPct / 100.0)
+    if _align and not na(_liqPx) and _liqPx > 0
+        stopPx := math.min(stopPx, _liqPx * (1.0 - _bufferPct / 100.0))
+    math.max(stopPx, _entryPx + syminfo.mintick)
+
+t3Val = f_t3(close, t3Len, t3Factor)
+volMa = ta.sma(volume, volLen)
+highVol = not na(volMa) and volume >= volMa * (volPct / 100.0)
+atrVal = ta.atr(atrLen)
+
+emaBase = ta.ema(close, baseLen)
+emaLong = ta.ema(close, longLen)
+emaShort = ta.ema(close, shortLen)
+lrSlope = ta.linreg(close, linregLen, 0) - ta.linreg(close, linregLen, 1)
+
+emaRegFast = ta.ema(close, regimeFastLen)
+emaRegSlow = ta.ema(close, regimeSlowLen)
+isBearRegime = close < emaRegSlow and emaRegFast < emaRegSlow
+isBullRegime = close > emaRegSlow and emaRegFast > emaRegSlow
+
+isBearCapMode = bearEntryMode == "接针且EMA200下限层(全币种推荐)"
+isNoBearMode = bearEntryMode == "禁止EMA200下开首仓(主流极致PF)"
+
+// 单次打包拉取 BTC 现价与涨跌幅 (无重绘 + ignore_invalid_symbol 防卡死)
+[btcCloseRaw, btcRetRaw] = request.security(btcSymbol, timeframe.period, [close, f_ret_pct(rsLookback)], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+hasBtc = not na(btcCloseRaw) and btcCloseRaw > 0
+selfRetPct = f_ret_pct(rsLookback)
+btcRetPct = nz(btcRetRaw, 0.0)
+rsExcessPct = hasBtc ? (selfRetPct - btcRetPct) : 0.0
+rsRatio = hasBtc ? (close / btcCloseRaw) : 1.0
+rsRatioMa = ta.ema(rsRatio, rsLookback)
+rsRatioBull = hasBtc and not na(rsRatioMa) and rsRatio > rsRatioMa
+
+isSelfBtc = syminfo.basecurrency == "BTC"
+rsIsLeader = (not isSelfBtc) and hasBtc and rsExcessPct >= 2.0 and rsRatioBull
+rsIsWeak = (not isSelfBtc) and hasBtc and rsExcessPct <= -2.0 and not rsRatioBull
+
+rsLongMult = not useBtcRs ? 1.0 : (rsIsLeader ? rsStrongMult : (rsIsWeak ? rsWeakMult : 1.0))
+rsShortMult = not useBtcRs ? 1.0 : (rsIsWeak ? rsStrongMult : (rsIsLeader ? rsWeakMult : 1.0))
+
+// 信号逻辑 (无未来函数, 收盘确认)
+t3Up = t3Val > t3Val[1] and close > t3Val
+t3Dn = t3Val < t3Val[1] and close < t3Val
+
+bullStruct = lrSlope > 0 and emaBase > emaLong and close > emaBase
+bearStruct = lrSlope < 0 and emaBase < emaShort and close < emaShort
+
+inDate = (not useDateRng) or (time >= startTime and time <= endTime)
+
+// -------------------- 7. 动态复利、挂单状态机与仓位计算 --------------------
+initCap = strategy.initial_capital
+closedEq = initCap + strategy.netprofit
+eqNow = strategy.equity
+effEq = closedEq > initCap ? initCap + (closedEq - initCap) * (compPct / 100.0) : math.max(0.0, closedEq)
+effRisk = baseRiskUsd * (effEq / initCap)
+alive = closedEq > initCap * 0.15 and eqNow > initCap * 0.15
+
+dropNeedPct = catSlPct + liqBufferPct
+longLevCapByCat = f_long_lev_for_drop(dropNeedPct, marginLongPct)
+shortLevCapByCat = f_short_lev_for_rise(dropNeedPct, marginShortPct)
+marginLongLevCap = 100.0 / marginLongPct
+marginShortLevCap = 100.0 / marginShortPct
+effMaxLevLong = alignCatLev and useCatSl ? math.min(maxTotalLev, longLevCapByCat, marginLongLevCap) : math.min(maxTotalLev, marginLongLevCap)
+effMaxLevShort = alignCatLev and useCatSl ? math.min(maxTotalLev, shortLevCapByCat, marginShortLevCap) : math.min(maxTotalLev, marginShortLevCap)
+// 杠杆已按灾难止损下调后，继续使用用户设定的灾难止损幅度。
+// 对齐开启且已经持仓时，止损价还会被抬到强平价之前，防止杠杆漂移后止损落到强平价外侧。
+effCatSlPct = catSlPct
+
+var int curLayers = 0
+var float waveRiskUnits = 0.0
+var bool pendLongLim = false
+var float pendLongPx = na
+var float pendLongMult = 0.0
+var int pendLongStartBar = na
+var int pendLongExpBar = na
+var float wavePeakPnl = 0.0
+
+posSize = strategy.position_size
+avgPx = strategy.position_avg_price
+
+// 检测熊市 ATR 限价接针单是否已成交 -> 初始化层数与风险单位
+if pendLongLim and posSize > 0
+    curLayers := 1
+    waveRiskUnits := pendLongMult
+    pendLongLim := false
+    pendLongPx := na
+    pendLongStartBar := na
+    pendLongExpBar := na
+    strategy.cancel("L_CAT_PEND")
+
+limitExpiredNow = false
+// 空仓时重置持仓计数；接针单到期、转弱、切禁开模式或失效则撤单。到期当根不重挂。
+if posSize == 0
+    curLayers := 0
+    waveRiskUnits := 0.0
+    wavePeakPnl := 0.0
+    expired = pendLongLim and not na(pendLongExpBar) and bar_index >= pendLongExpBar
+    if pendLongLim and (isNoBearMode or expired or (highVol and t3Dn and bearStruct) or (not inDate) or (not alive))
+        strategy.cancel("L1_LIM")
+        strategy.cancel("L_CAT_PEND")
+        pendLongLim := false
+        pendLongPx := na
+        pendLongStartBar := na
+        pendLongExpBar := na
+        limitExpiredNow := expired
+    if not pendLongLim
+        strategy.cancel("L_CAT")
+        strategy.cancel("S_CAT")
+        strategy.cancel("S_CAT_PEND")
+
+stopDist = math.max(atrMult * nz(atrVal, close * 0.01), close * 0.002)
+
+longTierMult = not useAsymTier ? 1.0 : (curLayers == 0 ? (bullSkipProbe and close >= emaRegSlow ? tier3Mult : tier1Mult) : (curLayers == 1 ? tier2Mult : tier3Mult))
+shortTierMult = not useAsymTier ? 1.0 : (curLayers == 0 ? tier1Mult : (curLayers == 1 ? tier2Mult : tier3Mult))
+longRegMult = not useRegimeScale ? 1.0 : (isBearRegime ? bearRegimeMult : bullRegimeMult)
+shortRegMult = not useRegimeScale ? 1.0 : (isBullRegime ? bearRegimeMult : bullRegimeMult)
+
+longFinalMult = longTierMult * longRegMult * rsLongMult
+shortFinalMult = shortTierMult * shortRegMult * rsShortMult
+
+curPosVal = math.abs(posSize) * close
+maxPosValLong = math.max(0.0, eqNow) * effMaxLevLong
+maxPosValShort = math.max(0.0, eqNow) * effMaxLevShort
+availValLong = math.max(0.0, maxPosValLong - curPosVal)
+availValShort = math.max(0.0, maxPosValShort - curPosVal)
+
+rawQtyLong = (effRisk * longFinalMult) / stopDist
+orderQtyLong = f_round_qty(math.min(rawQtyLong, close > 0 ? availValLong / close : 0.0), qtyStep)
+
+rawQtyShort = (effRisk * shortFinalMult) / stopDist
+orderQtyShort = f_round_qty(math.min(rawQtyShort, close > 0 ? availValShort / close : 0.0), qtyStep)
+
+unrPnlLong = posSize > 0 ? (close - avgPx) * posSize : 0.0
+unrPnlShort = posSize < 0 ? (avgPx - close) * math.abs(posSize) : 0.0
+
+if posSize > 0
+    wavePeakPnl := math.max(wavePeakPnl, unrPnlLong)
+else if posSize < 0
+    wavePeakPnl := math.max(wavePeakPnl, unrPnlShort)
+else
+    wavePeakPnl := 0.0
+
+trailArmed = useProfitTrail and wavePeakPnl >= trailArmR * effRisk
+trailFloor = wavePeakPnl * (1.0 - trailGivebackPct / 100.0)
+
+// -------------------- 8. 多头平仓与进场/加仓 --------------------
+slUnits = closeSlMode == "按累计风险单位(宽容持仓)" ? math.max(0.5, waveRiskUnits) : 1.0
+closeSlLimit = closeSlMult * effRisk * slUnits
+
+longTrendExit = posSize > 0 and highVol and t3Dn and bearStruct
+longCloseSlExit = posSize > 0 and useCloseSl and (unrPnlLong <= -closeSlLimit)
+longTrailExit = posSize > 0 and trailArmed and unrPnlLong <= trailFloor
+
+if longTrendExit
+    strategy.cancel_all()
+    strategy.close_all(comment="多头趋势退出")
+    curLayers := 0
+    waveRiskUnits := 0.0
+    wavePeakPnl := 0.0
+    pendLongLim := false
+    pendLongPx := na
+    pendLongStartBar := na
+    pendLongExpBar := na
+else if longCloseSlExit
+    strategy.cancel_all()
+    strategy.close_all(comment="多头收盘止损")
+    curLayers := 0
+    waveRiskUnits := 0.0
+    wavePeakPnl := 0.0
+    pendLongLim := false
+    pendLongPx := na
+    pendLongStartBar := na
+    pendLongExpBar := na
+else if longTrailExit
+    strategy.cancel_all()
+    strategy.close_all(comment="多头利润回吐")
+    curLayers := 0
+    waveRiskUnits := 0.0
+    wavePeakPnl := 0.0
+    pendLongLim := false
+    pendLongPx := na
+    pendLongStartBar := na
+    pendLongExpBar := na
+
+longBlocked = longTrendExit or longCloseSlExit or longTrailExit
+longSig = inDate and alive and highVol and t3Up and bullStruct
+if longSig and posSize >= 0 and not longBlocked
+    if posSize == 0 and orderQtyLong * close >= 50.0 and not limitExpiredNow
+        if close < emaRegSlow
+            if not isNoBearMode
+                // 熊市首仓不市价追高: 往回退 bearLimitAtr * ATR 挂限价接针单
+                limPx = math.max(syminfo.mintick, close - bearLimitAtr * nz(atrVal, close * 0.01))
+                limQty = f_round_qty(math.min((effRisk * longFinalMult) / stopDist, (math.max(0.0, eqNow) * effMaxLevLong) / limPx), qtyStep)
+                if limQty * limPx >= 50.0
+                    strategy.entry("L1_LIM", strategy.long, qty=limQty, limit=limPx, comment=pendLongLim ? "LONG(接针改价)" : "LONG(熊市接针)")
+                    if useCatSl
+                        projLiq = f_proj_liq_long(closedEq, limPx, limQty, marginLongPct)
+                        limStop = f_long_stop_px(limPx, effCatSlPct, projLiq, liqBufferPct, alignCatLev)
+                        strategy.exit("L_CAT_PEND", from_entry="L1_LIM", stop=limStop, comment="接针灾难止损")
+                    if not pendLongLim
+                        pendLongStartBar := bar_index
+                        pendLongExpBar := bar_index + bearLimitBars
+                    pendLongLim := true
+                    pendLongPx := limPx
+                    pendLongMult := longFinalMult
+        else
+            if pendLongLim
+                strategy.cancel("L1_LIM")
+                strategy.cancel("L_CAT_PEND")
+                pendLongLim := false
+                pendLongPx := na
+                pendLongStartBar := na
+                pendLongExpBar := na
+            curLayers := 1
+            waveRiskUnits := longFinalMult
+            strategy.entry("L1", strategy.long, qty=orderQtyLong, comment=bullSkipProbe ? "LONG(直爬)" : "LONG(探路)")
+            if useCatSl
+                projLiqMkt = f_proj_liq_long(closedEq, close, orderQtyLong, marginLongPct)
+                mktStop = f_long_stop_px(close, effCatSlPct, projLiqMkt, liqBufferPct, alignCatLev)
+                strategy.exit("L_CAT_PEND", from_entry="L1", stop=mktStop, comment="开仓灾难止损")
+    else if posSize > 0 and enablePyramid and curLayers < maxLayers
+        // 限层模式下，只要价格仍在 EMA200 下方则最多允许加到 bearMaxLayers 层；一旦站上 EMA200 自动解封
+        bearLayerBlocked = isBearCapMode and close < emaRegSlow and curLayers >= bearMaxLayers
+        floatGainPct = avgPx > 0 ? (close - avgPx) / avgPx * 100.0 : 0.0
+        if not bearLayerBlocked and floatGainPct >= minProfitAddPct and orderQtyLong * close >= 50.0
+            curLayers += 1
+            waveRiskUnits += longFinalMult
+            entryId = "L" + str.tostring(curLayers)
+            entryCmt = "爬梯+" + str.tostring(curLayers)
+            strategy.entry(entryId, strategy.long, qty=orderQtyLong, comment=entryCmt)
+
+// 已有多头仓位时，用持仓均价维护整仓灾难止损，并保证止损位于强平价之前。
+// 本根已经发出平仓时不再重挂，避免和 close_all 抢同一笔仓位。
+longCatStopPx = float(na)
+if useCatSl and posSize > 0 and avgPx > 0 and not longBlocked
+    liveLiqLong = strategy.margin_liquidation_price
+    longCatStopPx := f_long_stop_px(avgPx, effCatSlPct, liveLiqLong, liqBufferPct, alignCatLev)
+    strategy.cancel("L_CAT_PEND")
+    strategy.exit("L_CAT", stop=longCatStopPx, comment="灾难兜底止损")
+else if longBlocked
+    strategy.cancel("L_CAT")
+    strategy.cancel("L_CAT_PEND")
+
+// -------------------- 9. 空头逻辑 (仅当关闭只做多时生效) --------------------
+if not onlyLong
+    shortTrendExit = posSize < 0 and highVol and t3Up and bullStruct
+    shortCloseSlExit = posSize < 0 and useCloseSl and (unrPnlShort <= -closeSlLimit)
+    shortTrailExit = posSize < 0 and trailArmed and unrPnlShort <= trailFloor
+    if shortTrendExit
+        strategy.cancel_all()
+        strategy.close_all(comment="空头趋势退出")
+        curLayers := 0
+        waveRiskUnits := 0.0
+        wavePeakPnl := 0.0
+    else if shortCloseSlExit
+        strategy.cancel_all()
+        strategy.close_all(comment="空头收盘止损")
+        curLayers := 0
+        waveRiskUnits := 0.0
+        wavePeakPnl := 0.0
+    else if shortTrailExit
+        strategy.cancel_all()
+        strategy.close_all(comment="空头利润回吐")
+        curLayers := 0
+        waveRiskUnits := 0.0
+        wavePeakPnl := 0.0
+    shortBlocked = shortTrendExit or shortCloseSlExit or shortTrailExit
+    shortSig = inDate and alive and highVol and t3Dn and bearStruct
+    if shortSig and posSize <= 0 and not shortBlocked
+        if posSize == 0 and orderQtyShort * close >= 50.0
+            if pendLongLim
+                strategy.cancel("L1_LIM")
+                strategy.cancel("L_CAT_PEND")
+                pendLongLim := false
+                pendLongPx := na
+                pendLongStartBar := na
+                pendLongExpBar := na
+            curLayers := 1
+            waveRiskUnits := shortFinalMult
+            strategy.entry("S1", strategy.short, qty=orderQtyShort, comment="SHORT(探路)")
+            if useCatSl
+                projLiqS = f_proj_liq_short(closedEq, close, orderQtyShort, marginShortPct)
+                shortOpenStop = f_short_stop_px(close, effCatSlPct, projLiqS, liqBufferPct, alignCatLev)
+                strategy.exit("S_CAT_PEND", from_entry="S1", stop=shortOpenStop, comment="空头开仓灾难止损")
+        else if posSize < 0 and enablePyramid and curLayers < maxLayers
+            floatGainPctS = avgPx > 0 ? (avgPx - close) / avgPx * 100.0 : 0.0
+            if floatGainPctS >= minProfitAddPct and orderQtyShort * close >= 50.0
+                curLayers += 1
+                waveRiskUnits += shortFinalMult
+                sId = "S" + str.tostring(curLayers)
+                sCmt = "空梯+" + str.tostring(curLayers)
+                strategy.entry(sId, strategy.short, qty=orderQtyShort, comment=sCmt)
+    if useCatSl and posSize < 0 and avgPx > 0 and not shortBlocked
+        liveLiqShort = strategy.margin_liquidation_price
+        catShortStop = f_short_stop_px(avgPx, effCatSlPct, liveLiqShort, liqBufferPct, alignCatLev)
+        strategy.cancel("S_CAT_PEND")
+        strategy.exit("S_CAT", stop=catShortStop, comment="空头灾难止损")
+    else if shortBlocked
+        strategy.cancel("S_CAT")
+        strategy.cancel("S_CAT_PEND")
+
+// -------------------- 10. 主图可视化、挂单线与状态面板 --------------------
+t3Color = lrSlope > 0 ? color.new(color.lime, 0) : color.new(color.red, 0)
+plot(t3Val, title="T3(5,0.9)", color=t3Color, linewidth=2)
+plot(emaBase, title="EMA Base(10)", color=color.new(color.aqua, 35), linewidth=1)
+plot(emaLong, title="EMA Long(14)", color=color.new(color.orange, 35), linewidth=1)
+plot(emaRegFast, title="EMA50 (中趋势)", color=color.new(color.purple, 55), linewidth=1)
+plot(emaRegSlow, title="EMA200 (牛熊分界)", color=color.new(color.white, 50), linewidth=2)
+plot(posSize != 0 ? avgPx : na, title="持仓均价", color=color.new(color.yellow, 0), style=plot.style_linebr, linewidth=2)
+plot(pendLongLim and posSize == 0 ? pendLongPx : na, title="熊市ATR接针挂单价", color=color.new(color.teal, 0), style=plot.style_linebr, linewidth=2)
+plot(posSize > 0 ? longCatStopPx : na, title="多头灾难止损", color=color.new(color.red, 0), style=plot.style_linebr, linewidth=1)
+bgcolor(highVol and bullStruct ? color.new(color.green, 92) : highVol and bearStruct ? color.new(color.red, 92) : na)
+
+plotshape(showRsRibbon and rsIsLeader, title="RS领涨龙头", style=shape.square, location=location.bottom, color=color.new(color.lime, 20), size=size.tiny)
+plotshape(showRsRibbon and rsIsWeak, title="RS弱势跟跌", style=shape.square, location=location.bottom, color=color.new(color.red, 25), size=size.tiny)
+
+var table infoTbl = table.new(position.top_right, 2, 12, bgcolor=color.new(color.black, 78), border_width=1, border_color=color.gray)
+if barstate.islast
+    curLev = eqNow > 0 ? (math.abs(posSize) * close / eqNow) : 0.0
+    regTxt = isBearRegime ? "熊市降档(" + str.tostring(bearRegimeMult, "#.2") + "x)" : "牛市/正常(" + str.tostring(bullRegimeMult, "#.2") + "x)"
+    regClr = isBearRegime ? color.orange : color.lime
+    rsSign = rsExcessPct >= 0 ? "+" : ""
+    rsTxt = isSelfBtc ? "BTC基准(1.0x)" : (not hasBtc ? "BTC数据缺失(1.0x)" : (rsIsLeader ? "领涨 " + rsSign + str.tostring(rsExcessPct, "#.1") + "% (" + str.tostring(rsStrongMult, "#.2") + "x)" : (rsIsWeak ? "偏弱 " + rsSign + str.tostring(rsExcessPct, "#.1") + "% (" + str.tostring(rsWeakMult, "#.2") + "x)" : "中性 " + rsSign + str.tostring(rsExcessPct, "#.1") + "% (1.0x)")))
+    rsClr = isSelfBtc ? color.silver : (not hasBtc ? color.orange : (rsIsLeader ? color.lime : (rsIsWeak ? color.red : color.aqua)))
+    remBars = pendLongLim and not na(pendLongExpBar) ? math.max(0, pendLongExpBar - bar_index) : 0
+    modeTxt = isNoBearMode ? (close < emaRegSlow ? "熊市禁开(休眠)" : "牛市直爬(极致PF)") : (pendLongLim and posSize == 0 ? "接针挂单中(余" + str.tostring(remBars) + "K)" : (close < emaRegSlow ? (isBearCapMode ? "熊市接针(限" + str.tostring(bearMaxLayers) + "层)" : "熊市接针(不限层)") : (bullSkipProbe ? "牛市直爬(" + str.tostring(tier3Mult, "#.2") + "x)" : "牛市探路(" + str.tostring(tier1Mult, "#.2") + "x)")))
+    modeClr = isNoBearMode and close < emaRegSlow ? color.gray : (pendLongLim and posSize == 0 ? color.teal : (close < emaRegSlow ? color.orange : color.lime))
+    trailTxt = not useProfitTrail ? "关闭" : (trailArmed ? "已启动 峰值" + str.tostring(wavePeakPnl, "#.0") : "未启动")
+    catTxt = useCatSl ? (str.tostring(effCatSlPct, "#.0") + "% / 杠杆上限 " + str.tostring(effMaxLevLong, "#.2") + "x") : "关闭"
+    table.cell(infoTbl, 0, 0, "Stair v7.6", text_color=color.yellow, text_size=size.small)
+    table.cell(infoTbl, 1, 0, timeframe.period + " 风控收口版", text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 1, "大周期环境", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 1, regTxt, text_color=regClr, text_size=size.small)
+    table.cell(infoTbl, 0, 2, "熊市防失血", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 2, modeTxt, text_color=modeClr, text_size=size.small)
+    table.cell(infoTbl, 0, 3, "BTC强弱(RS)", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 3, useBtcRs ? rsTxt : "已关闭(1.0x)", text_color=useBtcRs ? rsClr : color.gray, text_size=size.small)
+    table.cell(infoTbl, 0, 4, "趋势斜率(19)", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 4, lrSlope > 0 ? "多头向上" : "空头向下", text_color=lrSlope > 0 ? color.lime : color.red, text_size=size.small)
+    table.cell(infoTbl, 0, 5, "下梯综合倍率", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 5, str.tostring(longFinalMult, "#.2") + "x (基" + str.tostring(effRisk, "#.0") + "U)", text_color=color.aqua, text_size=size.small)
+    table.cell(infoTbl, 0, 6, "当前层数", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 6, str.tostring(curLayers) + " / " + str.tostring(isBearCapMode and close < emaRegSlow ? bearMaxLayers : maxLayers), text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 7, "累计风险单位", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 7, str.tostring(waveRiskUnits, "#.2") + " R", text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 8, "当前杠杆", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 8, str.tostring(curLev, "#.2") + "x / " + str.tostring(effMaxLevLong, "#.2") + "x", text_color=curLev > effMaxLevLong * 0.8 ? color.orange : color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 9, "收盘止损线", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 9, useCloseSl ? "-" + str.tostring(closeSlLimit, "#.0") + " USD" : "关闭(纯趋势)", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 0, 10, "灾难止损", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 10, catTxt, text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 0, 11, "利润回吐", text_color=color.silver, text_size=size.small)
+    table.cell(infoTbl, 1, 11, trailTxt, text_color=trailArmed ? color.orange : color.silver, text_size=size.small)
